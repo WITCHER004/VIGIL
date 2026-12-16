@@ -1,7 +1,7 @@
 import "server-only";
 import { Prisma, type SignatureScheme, type WebhookEndpoint, type WebhookEvent } from "@prisma/client";
 import { randomBytes } from "node:crypto";
-import { db } from "./db";
+import { db, isDemoMode } from "./db";
 import { verifySignature } from "./hmac";
 import { detectEventType } from "./sample-payloads";
 
@@ -129,6 +129,15 @@ export async function ingestWebhook(input: IngestInput): Promise<WebhookEvent> {
  * across all endpoints in a single windowed batch query.
  */
 export async function pruneAllWebhookEvents(retentionPerEndpoint = EVENTS_RETAINED_PER_ENDPOINT): Promise<number> {
+  if (isDemoMode) {
+    const endpoints = await db.webhookEndpoint.findMany({ select: { id: true } });
+    let total = 0;
+    for (const ep of endpoints) {
+      total += await pruneEvents(ep.id, retentionPerEndpoint);
+    }
+    return total;
+  }
+
   const result = await db.$executeRaw`
     WITH ranked AS (
       SELECT id,

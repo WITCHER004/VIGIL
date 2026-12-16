@@ -1,13 +1,19 @@
 import "server-only";
 import { IncidentStatus, Prisma, type Monitor } from "@prisma/client";
-import { db } from "./db";
+import { db, isDemoMode } from "./db";
+import { getDemoStore } from "./demo-store";
 import { toUtcMidnight } from "./rollups";
 import { utcTimestamp } from "./sql";
 import {
   alignedWindow,
+  bucketSeries,
   classifyBar,
+  latencySummary,
   median,
+  percentile,
   RANGE_CONFIG,
+  sparkline,
+  uptimePercent,
   type SeriesPoint,
   type SparkBar,
   type TimeRange,
@@ -41,6 +47,18 @@ interface SeriesRow {
 
 /** Bucketed p50/p95/p99 for one monitor, or across all active monitors when `monitorId` is omitted. */
 export async function getLatencySeries(range: TimeRange, monitorId?: string, now = Date.now()): Promise<SeriesPoint[]> {
+  if (isDemoMode) {
+    const store = getDemoStore();
+    const { start, end } = alignedWindow(RANGE_CONFIG[range].windowMs, RANGE_CONFIG[range].bucketMs, now);
+    const activeIds = monitorId ? null : new Set(store.monitors.filter((m) => !m.isPaused).map((m) => m.id));
+    const samples = store.checkRuns.filter((c) => {
+      const t = c.checkedAt.getTime();
+      if (t < start || t >= end) return false;
+      return monitorId ? c.monitorId === monitorId : activeIds!.has(c.monitorId);
+    });
+    return bucketSeries(samples, range, now);
+  }
+
   const { windowMs, bucketMs } = RANGE_CONFIG[range];
   const { start, end, count } = alignedWindow(windowMs, bucketMs, now);
   const scope = monitorId
@@ -137,6 +155,91 @@ export async function getMonitorSummaries(opts: { ids?: string[]; now?: number }
   const day7Utc = toUtcMidnight(new Date(now - 7 * DAY));
   const day30Utc = toUtcMidnight(new Date(now - 30 * DAY));
   const spark = alignedWindow(DAY, HOUR, now);
+
+  if (isDemoMode) {
+    const store = getDemoStore();
+    const idSet = opts.ids ? new Set(opts.ids) : null;
+    const monitors = store.monitors
+      .filter((m) => !idSet || idSet.has(m.id))
+      .sort((a, b) => Number(a.isPaused) - Number(b.isPaused) || a.name.localeCompare(b.name));
+
+    const cutoff24Ms = now - DAY;
+    const minCheckMs = Math.min(cutoff24Ms, spark.start);
+    const checksByMonitor = new Map<string, typeof store.checkRuns>();
+    for (const c of store.checkRuns) {
+      if (idSet && !idSet.has(c.monitorId)) continue;
+      if (c.checkedAt.getTime() < minCheckMs) continue;
+      const list = checksByMonitor.get(c.monitorId) ?? [];
+      list.push(c);
+      checksByMonitor.set(c.monitorId, list);
+    }
+
+    const rollupsByMonitor = new Map<string, { total7: number; up7: number; total30: number; up30: number }>();
+    for (const s of store.monitorDailyStats) {
+      if (idSet && !idSet.has(s.monitorId)) continue;
+      if (s.day.getTime() < day30Utc.getTime()) continue;
+      const entry = rollupsByMonitor.get(s.monitorId) ?? { total7: 0, up7: 0, total30: 0, up30: 0 };
+      entry.total30 += s.totalChecks;
+      entry.up30 += s.upChecks;
+      if (s.day.getTime() >= day7Utc.getTime()) {
+        entry.total7 += s.totalChecks;
+        entry.up7 += s.upChecks;
+      }
+      rollupsByMonitor.set(s.monitorId, entry);
+    }
+
+    const incidentBy = new Map<string, (typeof store.incidents)[number]>();
+    for (const inc of [...store.incidents].sort((a, b) => b.startedAt.getTime() - a.startedAt.getTime())) {
+      if (inc.status === IncidentStatus.RESOLVED) continue;
+      if (idSet && !idSet.has(inc.monitorId)) continue;
+      if (!incidentBy.has(inc.monitorId)) incidentBy.set(inc.monitorId, inc);
+    }
+
+    return monitors.map((m) => {
+      const recent = checksByMonitor.get(m.id) ?? [];
+      const checks24 = recent.filter((c) => c.checkedAt.getTime() >= cutoff24Ms);
+      const total24 = checks24.length;
+      const up24 = checks24.reduce((acc, c) => acc + (c.ok ? 1 : 0), 0);
+      const lat24 = latencySummary(checks24);
+      const stat = rollupsByMonitor.get(m.id);
+      const total7 = stat && stat.total7 > 0 ? stat.total7 : total24;
+      const up7 = stat && stat.total7 > 0 ? stat.up7 : up24;
+      const total30 = stat && stat.total30 > 0 ? stat.total30 : total24;
+      const up30 = stat && stat.total30 > 0 ? stat.up30 : up24;
+      const inc = incidentBy.get(m.id);
+
+      return {
+        id: m.id,
+        name: m.name,
+        url: m.url,
+        method: m.method,
+        status: m.status,
+        isPaused: m.isPaused,
+        intervalSec: m.intervalSec,
+        timeoutMs: m.timeoutMs,
+        expectedStatus: m.expectedStatus,
+        bodyContains: m.bodyContains,
+        degradedThresholdMs: m.degradedThresholdMs,
+        showOnStatusPage: m.statusPageId != null,
+        lastCheckedAt: m.lastCheckedAt?.toISOString() ?? null,
+        lastLatencyMs: m.lastLatencyMs,
+        lastStatusCode: m.lastStatusCode,
+        consecutiveFailures: m.consecutiveFailures,
+        uptime24h: total24 > 0 ? pct(up24, total24) : null,
+        uptime7d: total7 > 0 ? pct(up7, total7) : null,
+        uptime30d: total30 > 0 ? pct(up30, total30) : null,
+        p50: lat24.p50,
+        p95: lat24.p95,
+        p99: lat24.p99,
+        checks24h: total24,
+        sparkline: sparkline(recent, m.degradedThresholdMs, now),
+        openIncident: inc
+          ? { id: inc.id, title: inc.title, status: inc.status, startedAt: inc.startedAt.toISOString() }
+          : null,
+      };
+    });
+  }
+
   const idFilter = opts.ids?.length ? Prisma.sql`AND "monitorId" IN (${Prisma.join(opts.ids)})` : Prisma.empty;
 
   const [monitors, windows24, statRollups, sparkRows, openIncidents] = await Promise.all([
@@ -265,6 +368,44 @@ export async function getMonitorDetail(id: string, range: TimeRange, now = Date.
   const responded = Prisma.sql`(ok OR "statusCode" IS NOT NULL)`;
 
   const fetchStats = async (): Promise<RangeRow | undefined> => {
+    if (isDemoMode) {
+      const store = getDemoStore();
+      const sinceMs = now - RANGE_CONFIG[range].windowMs;
+      if (range === "7D" || range === "30D") {
+        const rows = store.monitorDailyStats.filter((s) => s.monitorId === id && s.day.getTime() >= daySinceUtc.getTime());
+        const total = rows.reduce((a, r) => a + r.totalChecks, 0);
+        if (total > 0) {
+          const up = rows.reduce((a, r) => a + r.upChecks, 0);
+          const sumLat = rows.reduce((a, r) => a + r.sumLatencyMs, 0);
+          const p50s = rows.map((r) => r.p50Ms).filter((v): v is number => v != null).sort((a, b) => a - b);
+          const p95s = rows.map((r) => r.p95Ms).filter((v): v is number => v != null).sort((a, b) => a - b);
+          const p99s = rows.map((r) => r.p99Ms).filter((v): v is number => v != null).sort((a, b) => a - b);
+          return {
+            total,
+            up,
+            p50: percentile(p50s, 50),
+            p95: percentile(p95s, 95),
+            p99: percentile(p99s, 99),
+            mean: sumLat / total,
+            min: p50s[0] ?? null,
+            max: p99s.at(-1) ?? null,
+          };
+        }
+      }
+      const checks = store.checkRuns.filter((c) => c.monitorId === id && c.checkedAt.getTime() >= sinceMs);
+      const lat = latencySummary(checks);
+      return {
+        total: checks.length,
+        up: checks.reduce((a, c) => a + (c.ok ? 1 : 0), 0),
+        p50: lat.p50,
+        p95: lat.p95,
+        p99: lat.p99,
+        mean: lat.mean,
+        min: lat.min,
+        max: lat.max,
+      };
+    }
+
     if (range === "7D" || range === "30D") {
       const [daily] = await db.$queryRaw<RangeRow[]>`
         SELECT
@@ -293,13 +434,28 @@ export async function getMonitorDetail(id: string, range: TimeRange, now = Date.
     return raw;
   };
 
+  const fetchStatusCodes = async (): Promise<{ statusCode: number | null; count: number }[]> => {
+    if (isDemoMode) {
+      const sinceMs = now - RANGE_CONFIG[range].windowMs;
+      const counts = new Map<number | null, number>();
+      for (const c of getDemoStore().checkRuns) {
+        if (c.monitorId !== id || c.checkedAt.getTime() < sinceMs) continue;
+        counts.set(c.statusCode, (counts.get(c.statusCode) ?? 0) + 1);
+      }
+      return Array.from(counts.entries())
+        .map(([statusCode, count]) => ({ statusCode, count }))
+        .sort((a, b) => b.count - a.count);
+    }
+    return db.$queryRaw<{ statusCode: number | null; count: number }[]>`
+      SELECT "statusCode", count(*)::int AS count
+      FROM "CheckRun" WHERE "monitorId" = ${id} AND "checkedAt" >= ${since}
+      GROUP BY 1 ORDER BY 2 DESC`;
+  };
+
   const [series, stats, statusCodes, lastCheck, incidents] = await Promise.all([
     getLatencySeries(range, id, now),
     fetchStats(),
-    db.$queryRaw<{ statusCode: number | null; count: number }[]>`
-      SELECT "statusCode", count(*)::int AS count
-      FROM "CheckRun" WHERE "monitorId" = ${id} AND "checkedAt" >= ${since}
-      GROUP BY 1 ORDER BY 2 DESC`,
+    fetchStatusCodes(),
     db.checkRun.findFirst({ where: { monitorId: id }, orderBy: { checkedAt: "desc" } }),
     db.incident.findMany({
       where: { monitorId: id },

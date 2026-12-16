@@ -2,11 +2,15 @@ import "server-only";
 import { sendAlert } from "./alerts";
 import { MonitorStatus, type Monitor } from "@prisma/client";
 import { performance } from "node:perf_hooks";
-import { db } from "./db";
+import { db, isDemoMode } from "./db";
+import { isDemoClient } from "./demo-db";
+import { getDemoStore } from "./demo-store";
 import { applyCheckToIncidents } from "./incidents";
 import { recordDailyStatCheck } from "./rollups";
-import { safeFetch, SsrfError } from "./ssrf";
+import { getSimService, planSimResponse, type SimModeName } from "./sim";
+import { isRelativeSimPath, resolveTarget, safeFetch, SsrfError } from "./ssrf";
 import { deriveStatus, type IncidentAction } from "./stats";
+import { sleep } from "./utils";
 
 /**
  * Synthetic probe engine.
@@ -105,6 +109,23 @@ export function describeFetchError(err: unknown, timeoutMs: number): string {
   return (e?.cause?.message ?? e?.message ?? "Request failed").slice(0, 300);
 }
 
+function evaluateProbeResponse(
+  monitor: Pick<Monitor, "expectedStatus" | "bodyContains">,
+  status: number,
+  text: string,
+  latencyMs: number,
+): RawProbe {
+  const statusOk = status === monitor.expectedStatus;
+  const bodyOk = monitor.bodyContains ? text.includes(monitor.bodyContains) : null;
+  const ok = statusOk && bodyOk !== false;
+
+  let error: string | null = null;
+  if (!statusOk) error = `Expected HTTP ${monitor.expectedStatus}, received ${status}`;
+  else if (bodyOk === false) error = `Response body does not contain "${monitor.bodyContains!.slice(0, 80)}"`;
+
+  return { ok, statusCode: status, latencyMs, statusOk, bodyOk, error };
+}
+
 /** Perform the HTTP request and evaluate assertions. Never throws. */
 export async function executeProbe(
   monitor: Pick<Monitor, "url" | "method" | "expectedStatus" | "timeoutMs" | "bodyContains">,
@@ -112,6 +133,38 @@ export async function executeProbe(
 ): Promise<RawProbe> {
   const started = performance.now();
   try {
+    // In zero-DB demo mode, evaluate internal /api/sim/* endpoints in-process so
+    // simulator chaos state stays consistent across serverless instances.
+    if (isDemoMode && isRelativeSimPath(monitor.url)) {
+      const target = await resolveTarget(monitor.url, appOrigin);
+      const serviceId = target.url.pathname.slice("/api/sim/".length);
+      const svc = getSimService(serviceId);
+      if (!svc) {
+        const latencyMs = Math.max(1, Math.round(performance.now() - started));
+        return evaluateProbeResponse(monitor, 404, "", latencyMs);
+      }
+      const row = await db.simService.findUnique({ where: { id: svc.id }, select: { mode: true } });
+      const mode: SimModeName = row?.mode ?? svc.defaultMode;
+      const plan = planSimResponse(svc, mode);
+      await sleep(Math.min(plan.delayMs, monitor.timeoutMs));
+      const latencyMs = Math.max(1, Math.round(performance.now() - started));
+      if (plan.delayMs > monitor.timeoutMs) {
+        return {
+          ok: false,
+          statusCode: null,
+          latencyMs: monitor.timeoutMs,
+          statusOk: false,
+          bodyOk: monitor.bodyContains ? false : null,
+          error: `Request timed out after ${monitor.timeoutMs}ms`,
+        };
+      }
+      const text =
+        monitor.method === "HEAD"
+          ? ""
+          : JSON.stringify({ ...plan.body, servedAt: new Date().toISOString(), simulatedLatencyMs: plan.delayMs });
+      return evaluateProbeResponse(monitor, plan.status, text, latencyMs);
+    }
+
     const { response } = await safeFetch(monitor.url, appOrigin, {
       method: monitor.method,
       timeoutMs: monitor.timeoutMs,
@@ -119,16 +172,7 @@ export async function executeProbe(
     });
     const text = monitor.method === "HEAD" ? "" : await readBodyCapped(response.body);
     const latencyMs = Math.max(1, Math.round(performance.now() - started));
-
-    const statusOk = response.status === monitor.expectedStatus;
-    const bodyOk = monitor.bodyContains ? text.includes(monitor.bodyContains) : null;
-    const ok = statusOk && bodyOk !== false;
-
-    let error: string | null = null;
-    if (!statusOk) error = `Expected HTTP ${monitor.expectedStatus}, received ${response.status}`;
-    else if (bodyOk === false) error = `Response body does not contain "${monitor.bodyContains!.slice(0, 80)}"`;
-
-    return { ok, statusCode: response.status, latencyMs, statusOk, bodyOk, error };
+    return evaluateProbeResponse(monitor, response.status, text, latencyMs);
   } catch (err) {
     const latencyMs = Math.max(1, Math.round(performance.now() - started));
     return {
@@ -150,7 +194,9 @@ export async function probeMonitor(monitor: Monitor, source: ProbeSource, appOri
   const result = await db.$transaction(
     async (tx) => {
       // Serialise all state-machine work for this monitor across instances.
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${monitor.id}))`;
+      if (!isDemoClient(tx)) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${monitor.id}))`;
+      }
 
       const fresh = await tx.monitor.findUnique({ where: { id: monitor.id } });
       if (!fresh) throw new Error(`Monitor ${monitor.id} was deleted mid-probe`);
@@ -228,6 +274,23 @@ export async function probeMonitor(monitor: Monitor, source: ProbeSource, appOri
  * (several open dashboards + cron) never probe the same monitor twice.
  */
 export async function claimDueMonitors(limit = 25): Promise<Monitor[]> {
+  if (isDemoMode) {
+    const store = getDemoStore();
+    const nowMs = Date.now();
+    const due = store.monitors
+      .filter((m) => !m.isPaused && (m.lastCheckedAt == null || m.lastCheckedAt.getTime() <= nowMs - m.intervalSec * 1000))
+      .sort((a, b) => {
+        if (!a.lastCheckedAt && !b.lastCheckedAt) return 0;
+        if (!a.lastCheckedAt) return -1;
+        if (!b.lastCheckedAt) return 1;
+        return a.lastCheckedAt.getTime() - b.lastCheckedAt.getTime();
+      })
+      .slice(0, limit);
+    const now = new Date(nowMs);
+    for (const m of due) m.lastCheckedAt = now;
+    return due.map((m) => ({ ...m, lastCheckedAt: m.lastCheckedAt ? new Date(m.lastCheckedAt.getTime()) : null }));
+  }
+
   const rows = await db.$queryRaw<{ id: string }[]>`
     WITH due AS (
       SELECT id FROM "Monitor"
@@ -284,6 +347,10 @@ export async function runSweep(
 export async function pruneCheckRuns(budgetMs = 10_000): Promise<number> {
   const days = Math.max(31, Number(process.env.CHECK_RETENTION_DAYS) || 35);
   const cutoff = new Date(Date.now() - days * 86_400_000);
+  if (isDemoMode) {
+    const { count } = await db.checkRun.deleteMany({ where: { checkedAt: { lt: cutoff } } });
+    return count;
+  }
   const deadline = Date.now() + budgetMs;
   let total = 0;
   for (;;) {

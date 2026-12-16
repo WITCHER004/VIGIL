@@ -1,8 +1,9 @@
 import "server-only";
 import { IncidentStatus, Prisma } from "@prisma/client";
-import { db } from "./db";
+import { db, isDemoMode } from "./db";
+import { getDemoStore } from "./demo-store";
 import { utcTimestamp } from "./sql";
-import type { DailyUptime } from "./stats";
+import { utcDayKey, type DailyUptime } from "./stats";
 
 /**
  * Public status page read model: 30 UTC-day uptime bars per component plus
@@ -22,6 +23,25 @@ interface DayRow {
   up: number;
 }
 
+function summarizeStatusDaysInMemory(ids: string[], from: Date): DayRow[] {
+  const idSet = new Set(ids);
+  const fromMs = from.getTime();
+  const map = new Map<string, DayRow>();
+  for (const c of getDemoStore().checkRuns) {
+    if (!idSet.has(c.monitorId) || c.checkedAt.getTime() < fromMs) continue;
+    const day = utcDayKey(c.checkedAt);
+    const key = `${c.monitorId}:${day}`;
+    let row = map.get(key);
+    if (!row) {
+      row = { monitorId: c.monitorId, day, total: 0, up: 0 };
+      map.set(key, row);
+    }
+    row.total += 1;
+    if (c.ok) row.up += 1;
+  }
+  return Array.from(map.values());
+}
+
 export async function getStatusPage(slug: string, now = Date.now()) {
   const page = await db.statusPage.findUnique({
     where: { slug },
@@ -35,16 +55,18 @@ export async function getStatusPage(slug: string, now = Date.now()) {
   const dayKeys = Array.from({ length: DAYS }, (_, i) => new Date(from.getTime() + i * DAY).toISOString().slice(0, 10));
 
   const [rows, incidents] = await Promise.all([
-    ids.length
-      ? db.$queryRaw<DayRow[]>`
-          SELECT "monitorId",
-            to_char(date_trunc('day', "checkedAt"), 'YYYY-MM-DD') AS day,
-            count(*)::int AS total,
-            (count(*) FILTER (WHERE ok))::int AS up
-          FROM "CheckRun"
-          WHERE "monitorId" IN (${Prisma.join(ids)}) AND "checkedAt" >= ${utcTimestamp(from)}
-          GROUP BY 1, 2`
-      : Promise.resolve([] as DayRow[]),
+    !ids.length
+      ? Promise.resolve([] as DayRow[])
+      : isDemoMode
+        ? Promise.resolve(summarizeStatusDaysInMemory(ids, from))
+        : db.$queryRaw<DayRow[]>`
+            SELECT "monitorId",
+              to_char(date_trunc('day', "checkedAt"), 'YYYY-MM-DD') AS day,
+              count(*)::int AS total,
+              (count(*) FILTER (WHERE ok))::int AS up
+            FROM "CheckRun"
+            WHERE "monitorId" IN (${Prisma.join(ids)}) AND "checkedAt" >= ${utcTimestamp(from)}
+            GROUP BY 1, 2`,
     db.incident.findMany({
       where: {
         monitorId: { in: ids },

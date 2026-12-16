@@ -1,5 +1,8 @@
 import "server-only";
 import { MonitorStatus, Prisma, type PrismaClient } from "@prisma/client";
+import { isDemoClient } from "./demo-db";
+import { getDemoStore } from "./demo-store";
+import { percentile } from "./stats";
 
 export function toUtcMidnight(d: Date): Date {
   return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 0, 0, 0, 0));
@@ -63,6 +66,31 @@ export async function refreshDailyStatPercentiles(
 ): Promise<number> {
   const dayStart = toUtcMidnight(targetDate);
   const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
+
+  if (isDemoClient(db)) {
+    const byMonitor = new Map<string, number[]>();
+    for (const c of getDemoStore().checkRuns) {
+      if (monitorId && c.monitorId !== monitorId) continue;
+      const t = c.checkedAt.getTime();
+      if (t < dayStart.getTime() || t >= dayEnd.getTime()) continue;
+      if (!(c.ok || c.statusCode != null)) continue;
+      const list = byMonitor.get(c.monitorId) ?? [];
+      list.push(c.latencyMs);
+      byMonitor.set(c.monitorId, list);
+    }
+    for (const [mId, latencies] of byMonitor) {
+      latencies.sort((a, b) => a - b);
+      await db.monitorDailyStat.updateMany({
+        where: { monitorId: mId, day: dayStart },
+        data: {
+          p50Ms: percentile(latencies, 50),
+          p95Ms: percentile(latencies, 95),
+          p99Ms: percentile(latencies, 99),
+        },
+      });
+    }
+    return byMonitor.size;
+  }
 
   const filter = monitorId ? Prisma.sql`AND "monitorId" = ${monitorId}` : Prisma.empty;
 
